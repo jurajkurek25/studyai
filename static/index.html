@@ -272,7 +272,7 @@ async function goPdf() {
   if (d.success) {
     document.getElementById('pp').style.width = '100%';
     document.getElementById('ps').textContent = `✓ Načítaných ${d.topics.length} tém`;
-    setTimeout(() => askResources(), 700);
+    setTimeout(() => askResources(d.topics.length), 700);
   } else {
     document.getElementById('ps').textContent = '✗ ' + d.error;
     setTimeout(goManual, 1800);
@@ -297,16 +297,19 @@ async function submitManual() {
   const topics = raw.split('\n').map(l => l.replace(/^\d+[\.\)]\s*/, '').trim()).filter(Boolean);
   const r = await fetch('/api/topics', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({session_id:sid, topics}) });
   const d = await r.json();
-  if (d.success) askResources();
+  if (d.success) askResources(d.topics.length);
 }
 
-function askResources() {
+function askResources(topicCount) {
+  const count = topicCount || 0;
+  const warn = count > 10 ? `<p style="color:var(--yellow);font-size:12px">⚠️ Máš ${count} tém – hľadanie zdrojov by trvalo ~${Math.round(count*1.5)} minút. Odporúčame preskočiť.</p>` : '';
   setCard(`
     <h2>🔍 Vzdelávacie zdroje</h2>
-    <p class="sub">Mám pre každú tému vyhľadať materiály? (web search, trvá 1–2 min)</p>
+    <p class="sub">Mám vyhľadať materiály? Claude pozná väčšinu tém aj bez toho.</p>
+    ${warn}
     <button class="opt" onclick="doResources()">
-      <div class="t">✓ Áno, nájdi zdroje</div>
-      <div class="d">Web search + fetch – key points, linky, YouTube</div>
+      <div class="t">✓ Áno, nájdi zdroje (pomalé)</div>
+      <div class="d">Web search pre prvých 5 tém – ~5 minút</div>
     </button>
     <button class="opt" onclick="startTutoring()">
       <div class="t">→ Preskočiť, rovno na výučbu</div>

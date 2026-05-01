@@ -154,8 +154,9 @@ async def find_resources(session_id: str):
     ai = get_ai(session_id)
 
     async def generate():
-        for i, topic in enumerate(ai.topics):
-            yield f"data: {json.dumps({'type': 'progress', 'topic': topic, 'i': i+1, 'total': len(ai.topics)})}\n\n"
+        topics_to_search = ai.topics[:5]  # max 5, inak trvá večnosť
+        for i, topic in enumerate(topics_to_search):
+            yield f"data: {json.dumps({'type': 'progress', 'topic': topic, 'i': i+1, 'total': len(topics_to_search)})}\n\n"
 
             prompt = f"""Nájdi najlepšie vzdelávacie materiály pre tému: "{topic}"
 Použi web_search a web_fetch. Hľadaj vysvetlenia, príklady, YouTube videá.
