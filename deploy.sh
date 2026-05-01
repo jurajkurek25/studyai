@@ -45,11 +45,18 @@ if [[ -d ".git" ]]; then
   git checkout "${BRANCH}"
   git pull origin "${BRANCH}"
   ok "Repo aktualizované."
-else
-  inf "  Klonem repo..."
+elif [[ -z "$(ls -A .)" ]]; then
+  inf "  Klonem repo (prázdny adresár)..."
   git clone "${REPO}" .
   git checkout "${BRANCH}"
   ok "Repo naklonované."
+else
+  inf "  Adresár existuje bez .git – inicializujem repo..."
+  git init
+  git remote add origin "${REPO}"
+  git fetch origin
+  git checkout "${BRANCH}"
+  ok "Repo inicializované."
 fi
 
 # ── 3. .env ───────────────────────────────────
