@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """
-StudyAI - AI Tutoring Application
-Finds learning resources and teaches you exam material efficiently.
-Exam in 2 days? Let's go!
+StudyAI v2 – AI Tutoring Application with Evidence-Based Learning
+Techniques: Active Recall, Spaced Repetition (SM-2), Feynman, Interleaving,
+Elaborative Interrogation, Dual Coding, Chunking, Immediate Feedback.
 """
 
 import os
 import sys
 import json
 import re
+import math
+import random
 import anthropic
+from dataclasses import dataclass, field
+from typing import Literal
 
 # ── ANSI colors ──────────────────────────────────────────────────────────────
 
@@ -21,6 +25,7 @@ class C:
     GREEN = "\033[92m"
     YEL   = "\033[93m"
     RED   = "\033[91m"
+    DIM   = "\033[2m"
     END   = "\033[0m"
 
 def header(text: str):
@@ -41,15 +46,71 @@ def err(text: str):
 def info(text: str):
     print(f"{C.YEL}  {text}{C.END}")
 
+def dim(text: str):
+    print(f"{C.DIM}  {text}{C.END}")
 
-# ── Helpers ───────────────────────────────────────────────────────────────────
+
+# ── Spaced Repetition (SM-2) ──────────────────────────────────────────────────
+
+@dataclass
+class TopicState:
+    topic: str
+    status: Literal["not_started", "learning", "reviewing", "mastered"] = "not_started"
+    confidence: int = 0          # 0–5 (SM-2 quality score)
+    repetitions: int = 0
+    ease_factor: float = 2.5
+    next_review_in: int = 1      # days
+    correct_answers: int = 0
+    total_questions: int = 0
+
+    def update_sm2(self, quality: int):
+        """SM-2 algorithm update. quality: 0-5 (5=perfect, 3=pass, <3=fail)."""
+        quality = max(0, min(5, quality))
+        self.confidence = quality
+        self.total_questions += 1
+        if quality >= 3:
+            self.correct_answers += 1
+            if self.repetitions == 0:
+                self.next_review_in = 1
+            elif self.repetitions == 1:
+                self.next_review_in = 6
+            else:
+                self.next_review_in = round(self.next_review_in * self.ease_factor)
+            self.repetitions += 1
+        else:
+            self.repetitions = 0
+            self.next_review_in = 1
+        self.ease_factor = max(1.3, self.ease_factor + 0.1 - (5 - quality) * 0.08)
+        if quality >= 4:
+            self.status = "mastered" if self.repetitions >= 3 else "reviewing"
+        elif quality >= 3:
+            self.status = "reviewing"
+        else:
+            self.status = "learning"
+
+    def accuracy(self) -> float:
+        if self.total_questions == 0:
+            return 0.0
+        return self.correct_answers / self.total_questions
+
+    def priority_score(self) -> float:
+        """Higher = needs attention. Low confidence + low repetitions = high priority."""
+        conf_score = (5 - self.confidence) / 5.0
+        rep_penalty = 1.0 / (1 + self.repetitions)
+        return conf_score * 0.7 + rep_penalty * 0.3
+
+    def conf_bar(self) -> str:
+        filled = round(self.confidence)
+        bar = "█" * filled + "░" * (5 - filled)
+        stars = "★" * filled + "☆" * (5 - filled)
+        color = C.RED if self.confidence <= 2 else (C.YEL if self.confidence <= 3 else C.GREEN)
+        return f"{color}{stars}{C.END} [{self.confidence}/5]"
+
+
+# ── Tool loop ─────────────────────────────────────────────────────────────────
 
 def run_tool_loop(client: anthropic.Anthropic, model: str, messages: list, tools: list,
                   max_tokens: int = 4096, system: str = "") -> str:
-    """
-    Drive the tool-use loop (web_search / web_fetch) and return the final text.
-    Handles arbitrarily many round-trips until stop_reason == 'end_turn'.
-    """
     kwargs = dict(model=model, max_tokens=max_tokens, tools=tools, messages=messages)
     if system:
         kwargs["system"] = system
@@ -57,35 +118,24 @@ def run_tool_loop(client: anthropic.Anthropic, model: str, messages: list, tools
     full_text = ""
     while True:
         resp = client.messages.create(**kwargs)
-
-        # Collect text blocks
         for block in resp.content:
             if block.type == "text":
                 full_text += block.text
-
         if resp.stop_reason != "tool_use":
             break
-
-        # Build tool results
         tool_results = []
         for block in resp.content:
             if block.type == "tool_use":
-                # Server-side tools (web_search / web_fetch) are executed by
-                # Anthropic's infrastructure – we just echo back a placeholder
-                # so the loop can continue.  In practice the API resolves them.
                 tool_results.append({
                     "type": "tool_result",
                     "tool_use_id": block.id,
                     "content": "(server-side tool result)",
                 })
-
-        # Append assistant turn + tool results
         messages = messages + [
             {"role": "assistant", "content": resp.content},
             {"role": "user",      "content": tool_results},
         ]
         kwargs["messages"] = messages
-
     return full_text.strip()
 
 
@@ -104,21 +154,20 @@ class StudyAI:
             sys.exit(1)
 
         self.client = anthropic.Anthropic(api_key=api_key)
-        # Use Sonnet for fast resource discovery, Opus for rich tutoring
         self.model_fast  = "claude-sonnet-4-6"
         self.model_tutor = "claude-opus-4-7"
 
         self.topics: list[str] = []
         self.resources: dict   = {}
-        self.history: list     = []   # conversation history for tutoring
+        self.states: dict[str, TopicState] = {}
+        self.history: list     = []
+        self.current_topic_idx: int = 0
+        self.mode: Literal["explain", "recall", "feynman"] = "explain"
 
     # ── Step 1: topics ────────────────────────────────────────────────────────
 
     def extract_topics_from_pdf(self, pdf_url: str) -> list[str]:
-        """Fetch the PDF via web_fetch and extract exam topics."""
         info(f"Fetching PDF: {pdf_url}")
-
-        # Try to convert Google Drive share URL → direct download
         m = re.search(r"/d/([a-zA-Z0-9_-]+)", pdf_url)
         urls_to_try = []
         if m:
@@ -158,9 +207,8 @@ Ak sa PDF nepodarí načítať, napíš práve: FAILED"""
         return []
 
     def ask_manual_topics(self) -> list[str]:
-        """Fallback: let the user type topics line by line."""
         section("Zadaj témy manuálne")
-        print("Zadam každú tému na nový riadok. Prázdny riadok = koniec.\n")
+        print("Zadám každú tému na nový riadok. Prázdny riadok = koniec.\n")
         topics = []
         while True:
             t = input(f"  Téma {len(topics)+1}: ").strip()
@@ -172,20 +220,23 @@ Ak sa PDF nepodarí načítať, napíš práve: FAILED"""
                 topics.append(t)
         return topics
 
+    def init_states(self):
+        for t in self.topics:
+            self.states[t] = TopicState(topic=t)
+
+    def sorted_topics_by_priority(self) -> list[str]:
+        return sorted(self.topics, key=lambda t: -self.states[t].priority_score())
+
     # ── Step 2: resources ─────────────────────────────────────────────────────
 
     def find_resources(self) -> dict:
-        """
-        For each topic, search the web for learning material and return a
-        structured dict with key_points, sources and a quick_summary.
-        """
         resources = {}
         total = len(self.topics)
         for i, topic in enumerate(self.topics, 1):
             info(f"[{i}/{total}] Hľadám zdroje: {topic}")
             prompt = f"""Nájdi najlepšie vzdelávacie materiály pre tému: "{topic}"
 
-Použi web_search a web_fetch.  Hľadaj:
+Použi web_search a web_fetch. Hľadaj:
 - Stručné vysvetlenia (Wikipedia, encyklopédie, tutoriály)
 - YouTube videá alebo online kurzy (slovenské/české preferuj)
 - Príklady a cvičenia
@@ -206,7 +257,6 @@ Odpovedz IBA JSON-om (žiadny iný text):
                 max_tokens=2048,
             )
 
-            # Try to parse JSON; fall back to raw text snippet
             m = re.search(r"\{.*\}", raw, re.DOTALL)
             if m:
                 try:
@@ -224,36 +274,98 @@ Odpovedz IBA JSON-om (žiadny iný text):
     def _build_system_prompt(self) -> str:
         topics_list = "\n".join(f"  {i+1}. {t}" for i, t in enumerate(self.topics))
         res_json = json.dumps(self.resources, ensure_ascii=False, indent=2)
-        return f"""Si expertný AI tutor. Študent má skúšku O 2 DNI.
+
+        # Build topic states summary
+        states_lines = []
+        for t in self.topics:
+            s = self.states[t]
+            acc = f"{s.accuracy()*100:.0f}%" if s.total_questions > 0 else "nové"
+            states_lines.append(f"  • {t}: {s.status}, istota={s.confidence}/5, úspešnosť={acc}")
+        states_summary = "\n".join(states_lines)
+
+        return f"""Si expertný AI tutor. Študent má skúšku O 2 DNI. Používaš vedecky overené techniky učenia.
 
 ═══ TÉMY NA SKÚŠKU ═══
 {topics_list}
 
+═══ STAV ŠTÚDIA ═══
+{states_summary}
+
 ═══ NÁJDENÉ ZDROJE & KĽÚČOVÉ BODY ═══
 {res_json}
 
-═══ TVOJA ÚLOHA ═══
-• Vyučuj systematicky, téma po téme
-• Každú tému vysvetli (jasne, stručne), daj príklad, potom urob MINI-KVÍZ (3 otázky)
-• Oprav chyby jemne, pochváľ správne odpovede
-• Odkazuj na konkrétne zdroje ktoré poznáš
-• Používaj mnemotechniky, skratky, analógie
-• Hovor po SLOVENSKY (alebo česky ak si to student praje)
-• Buď povzbudzujúci – skúška je blízko, čas je vzácny!
+═══ 8 TECHNÍK KTORÉ MUSÍŠ POUŽÍVAŤ ═══
 
-═══ PRÍKAZY KTORÉ STUDENT MÔŽE PÍSAŤ ═══
-kvíz      → spusti test z aktuálnej témy
+1. AKTÍVNE VYBAVOVANIE (Active Recall)
+   • NIKDY nezačni vysvetľovaním! Najprv sa opýtaj: "Čo vieš o [téme]?"
+   • Nechaj študenta odpovedať pred každým vysvetlením
+   • Táto technika zvyšuje zapamätanie o 50% oproti pasívnemu čítaniu
+
+2. PRIESTOROVÉ OPAKOVANIE (Spaced Repetition)
+   • Po každej odpovedi sa opýtaj na skóre istoty 1-5
+   • Ak odpíše "konf X", zaznamenaj to
+   • Slabšie témy sa opakujú častejšie automaticky
+
+3. FEYNMANOVA TECHNIKA
+   • Keď príde príkaz "feynman": požiadaj študenta aby TY vysvetlil tému
+   • Oprav nepresnosti jemne, doplň čo chýba
+   • "Ak to vieš vysvetliť jednoducho, naozaj to vieš"
+
+4. PREKLADANIE (Interleaving)
+   • Po každej novej téme sa opýtaj 1 otázku z INEJ témy ktorú sme prebrali
+   • Miešanie tém zvyšuje dlhodobú retenciu o 43%
+
+5. ELABORATÍVNY VÝSLUCH (Elaborative Interrogation)
+   • Pýtaj sa "Prečo je to tak?", "Ako to súvisí s X?", "Čo by sa stalo ak...?"
+   • Tieto otázky budujú hlboké pochopenie, nie len memorovanie
+
+6. DUÁLNE KÓDOVANIE (Dual Coding)
+   • Ku každej téme pridaj ASCII diagram, schému alebo vizualizáciu:
+     Príklad: [Vstup] → [Spracovanie] → [Výstup]
+   • Vizuálna + verbálna reprezentácia zdvojnásobí zapamätanie
+
+7. CHUNKING (Rozdelenie na kusy)
+   • Každú tému rozdeľ na MAX 5 kľúčových "kusov"
+   • Čísla, vzorce a kroky prezentuj ako: 1. krok → 2. krok → 3. krok
+   • Nikdy neprezentuj viac ako 7±2 informácií naraz
+
+8. OKAMŽITÁ SPÄTNÁ VÄZBA
+   • Na každú odpoveď reaguj IHNEĎ: čo bolo správne, čo nie a prečo
+   • Chybné odpovede sú najlepšia príležitosť na učenie
+   • Buď konkrétny: "Máš pravdu v X, ale Y je inak, pretože Z"
+
+═══ MÓDY VÝUČBY ═══
+• explain = štandardný EEQ cyklus (Engage → Explain → Quiz)
+• recall  = študent najprv odpovedá, potom vidí vysvetlenie
+• feynman = študent vysvetľuje tebe, ty opravuješ
+
+Aktuálny mód: {self.mode}
+
+═══ PRÍKAZY ═══
+kvíz      → 5-otázkový test (mix typov: MCQ, voľná odpoveď, aplikácia)
+flash     → rýchle kartičky – 10 otázok, čas je vzácny
+feynman   → študent vysvetľuje tebe (ty opravuješ)
+recall    → prepni do recall módu
 ďalej     → nasledujúca téma
 späť      → predchádzajúca téma
-zopakuj   → rýchle zhrnutie aktuálnej témy
-príklad   → ďalší príklad
+zopakuj   → rýchle zhrnutie (chunked, s ASCII schémou)
+príklad   → konkrétny príklad z praxe
 zdroj     → ukáž zdroje a linky
-stav      → koľko tém je hotových
-pomoc     → zobraz tieto príkazy
-exit      → ukonči reláciu"""
+stav      → koľko tém je hotových (s confidence barmi)
+slabé     → ukáž najtažšie témy, začni s nimi
+plán      → optimálny plán štúdia na 2 dni
+konf [N]  → zaznamenaj istotu 1-5 pre aktuálnu tému
+pomoc     → všetky príkazy
+exit      → ukonči reláciu
+
+═══ ŠTÝL ═══
+• Hovor po SLOVENSKY
+• Buď konkrétny, nie vágny
+• Vždy ukonči každú sekciu OTÁZKOU alebo VÝZVOU pre študenta
+• Skúška je za 2 dni – čas je vzácny, buď efektívny!
+• Pochváľ správne odpovede, oprav chyby empaticky"""
 
     def _stream_response(self, messages: list, system: str) -> str:
-        """Stream a tutoring response and return full text."""
         print(f"\n{C.BOLD}{C.CYAN}Tutor:{C.END} ", end="", flush=True)
         full = ""
         try:
@@ -270,7 +382,6 @@ exit      → ukonči reláciu"""
                             print(event.delta.text, end="", flush=True)
                             full += event.delta.text
         except anthropic.BadRequestError as exc:
-            # Adaptive thinking not supported in this context – retry without
             err(f"Streaming error: {exc}")
             resp = self.client.messages.create(
                 model=self.model_tutor,
@@ -285,13 +396,155 @@ exit      → ukonči reláciu"""
         print()
         return full.strip()
 
+    def _current_topic(self) -> str:
+        if not self.topics:
+            return ""
+        return self.topics[self.current_topic_idx % len(self.topics)]
+
+    def _handle_command(self, cmd: str) -> bool:
+        """Handle special commands. Returns True if handled."""
+        cmd_lower = cmd.lower().strip()
+
+        if cmd_lower in ("ďalej", "dalej", "next"):
+            self.current_topic_idx = min(self.current_topic_idx + 1, len(self.topics) - 1)
+            topic = self._current_topic()
+            self.history.append({"role": "user", "content":
+                f"Prejdi na tému: {topic}. Začni aktívnym vybavovaním – opýtaj sa čo viem, potom vysvetli."})
+            return True
+
+        if cmd_lower in ("späť", "spat", "back"):
+            self.current_topic_idx = max(self.current_topic_idx - 1, 0)
+            topic = self._current_topic()
+            self.history.append({"role": "user", "content":
+                f"Vráť sa na tému: {topic}. Zhrň čo sme prebrali."})
+            return True
+
+        if cmd_lower in ("slabé", "slabe", "weak"):
+            sorted_t = self.sorted_topics_by_priority()
+            weak = sorted_t[:3]
+            print(f"\n{C.BOLD}{C.RED}Najslabšie témy:{C.END}")
+            for i, t in enumerate(weak, 1):
+                s = self.states[t]
+                print(f"  {i}. {t} — {s.conf_bar()}")
+            self.history.append({"role": "user", "content":
+                f"Začni s najtažšími témami v tomto poradí: {', '.join(weak)}. "
+                f"Použi active recall a elaboratívny výsluch."})
+            return True
+
+        if cmd_lower in ("plán", "plan"):
+            sorted_t = self.sorted_topics_by_priority()
+            plan_topics = "\n".join(f"  {i+1}. {t}" for i, t in enumerate(sorted_t))
+            self.history.append({"role": "user", "content":
+                f"Navrhni optimálny 2-dňový plán štúdia pre tieto témy zoradené podľa priority:\n{plan_topics}\n"
+                f"Používaj techniky: active recall, spaced repetition, feynman, interleaving. "
+                f"Rozdeľ čas na bloky po 25 minút (Pomodoro). Buď konkrétny."})
+            return True
+
+        if cmd_lower in ("flash",):
+            topic = self._current_topic()
+            self.history.append({"role": "user", "content":
+                f"Spusti FLASH KARTIČKY pre tému '{topic}'. "
+                f"Daj mi 10 rýchlych otázok (jedna po druhej). "
+                f"Mix: definície, aplikácie, príklady. "
+                f"Na konci daj skóre a zhrnutie čo si neviem."})
+            return True
+
+        if cmd_lower in ("feynman",):
+            self.mode = "feynman"
+            topic = self._current_topic()
+            self.history.append({"role": "user", "content":
+                f"Feynmanova technika pre tému '{topic}'. "
+                f"Počúvaj moje vysvetlenie a opravuj chyby. Začni: 'Vysvetli mi {topic} vlastnými slovami, "
+                f"ako by si to vysvetlil niekomu kto to nikdy nepočul.'"})
+            return True
+
+        if cmd_lower in ("recall",):
+            self.mode = "recall"
+            topic = self._current_topic()
+            self.history.append({"role": "user", "content":
+                f"Prepni do recall módu pre tému '{topic}'. "
+                f"Najprv sa opýtaj čo viem, nechaj ma odpovedať, potom doplň čo chýba."})
+            return True
+
+        m = re.match(r"konf\s+([1-5])", cmd_lower)
+        if m:
+            score = int(m.group(1))
+            topic = self._current_topic()
+            if topic in self.states:
+                self.states[topic].update_sm2(score)
+                s = self.states[topic]
+                print(f"\n{C.GREEN}✓ Zaznamenaná istota {score}/5 pre '{topic}'{C.END}")
+                print(f"  {s.conf_bar()}")
+                if score <= 2:
+                    print(f"  {C.YEL}→ Táto téma bude zopakovana skôr (SM-2){C.END}")
+                elif score >= 4:
+                    print(f"  {C.GREEN}→ Výborne! Ďalšie opakovanie o {s.next_review_in} deň/dní{C.END}")
+            return True
+
+        if cmd_lower in ("stav", "status"):
+            self._print_status()
+            return True
+
+        return False
+
+    def _print_status(self):
+        print(f"\n{C.BOLD}{C.BLUE}═══ POKROK V ŠTÚDIU ═══{C.END}")
+        mastered = sum(1 for s in self.states.values() if s.status == "mastered")
+        reviewing = sum(1 for s in self.states.values() if s.status == "reviewing")
+        learning = sum(1 for s in self.states.values() if s.status == "learning")
+        not_started = sum(1 for s in self.states.values() if s.status == "not_started")
+
+        total = len(self.topics)
+        print(f"  {C.GREEN}✓ Zvládnuté:{C.END}    {mastered}/{total}")
+        print(f"  {C.YEL}↻ Opakujem:{C.END}     {reviewing}/{total}")
+        print(f"  {C.BLUE}▶ Učím sa:{C.END}      {learning}/{total}")
+        print(f"  {C.DIM}○ Nezačaté:{C.END}     {not_started}/{total}")
+        print()
+        for t in self.topics:
+            s = self.states[t]
+            marker = "▶" if t == self._current_topic() else " "
+            print(f"  {marker} {t[:35]:<35} {s.conf_bar()}")
+
+    def _print_session_summary(self):
+        header("ZÁVER RELÁCIE – Výsledky štúdia")
+        total_q = sum(s.total_questions for s in self.states.values())
+        total_c = sum(s.correct_answers for s in self.states.values())
+        if total_q > 0:
+            overall = total_c / total_q * 100
+            print(f"  {C.BOLD}Celková úspešnosť: {overall:.0f}% ({total_c}/{total_q} odpovedí){C.END}\n")
+
+        print(f"  {C.BOLD}Témy podľa istoty:{C.END}")
+        sorted_states = sorted(self.states.values(), key=lambda s: s.confidence, reverse=True)
+        for s in sorted_states:
+            acc_str = f"({s.correct_answers}/{s.total_questions})" if s.total_questions > 0 else "(neohodnotené)"
+            print(f"  {s.topic[:40]:<40} {s.conf_bar()} {acc_str}")
+
+        weak = [s.topic for s in sorted_states if s.confidence <= 2]
+        if weak:
+            print(f"\n  {C.RED}{C.BOLD}⚠ Zopakuj pred skúškou:{C.END}")
+            for t in weak:
+                print(f"  {C.RED}  → {t}{C.END}")
+
+        strong = [s.topic for s in sorted_states if s.confidence >= 4]
+        if strong:
+            print(f"\n  {C.GREEN}{C.BOLD}✓ Dobre ovládaš:{C.END}")
+            for t in strong[:3]:
+                print(f"  {C.GREEN}  ✓ {t}{C.END}")
+
+        print(f"\n{C.GREEN}{C.BOLD}  Hodne šťastia na skúške! Dáš to! 🍀{C.END}\n")
+
     def tutoring_session(self):
-        """Interactive tutoring loop."""
-        header("StudyAI – Interaktívna výučba")
+        header("StudyAI v2 – Interaktívna výučba")
         system = self._build_system_prompt()
 
-        # Kickoff message
-        kick = "Ahoj! Predstav sa, povedz aké témy nás čakajú a začni s prvou témou."
+        # Kickoff with active recall framing
+        topic = self._current_topic()
+        kick = (
+            f"Ahoj! Si môj AI tutor pre skúšku. Predstav sa stručne a povedz mi o 8 technikách "
+            f"ktoré budeš používať (1 veta každá). Potom začni s témou '{topic}' – "
+            f"použij aktívne vybavovanie: opýtaj sa čo o tejto téme viem, potom vysvetli "
+            f"s ASCII schémou a chunking-om. Skúška je o 2 dni!"
+        )
         self.history = [{"role": "user", "content": kick}]
         reply = self._stream_response(self.history, system)
         self.history.append({"role": "assistant", "content": reply})
@@ -308,18 +561,47 @@ exit      → ukonči reláciu"""
                 continue
 
             if user_in.lower() in ("exit", "quit", "koniec"):
-                print(f"\n{C.GREEN}{C.BOLD}Hodne šťastia na skúške! Zvládneš to! 🍀{C.END}")
+                self._print_session_summary()
                 break
 
-            self.history.append({"role": "user", "content": user_in})
+            if user_in.lower() in ("pomoc", "help", "?"):
+                self._print_help()
+                continue
+
+            # Handle commands that need local state update first
+            handled = self._handle_command(user_in)
+            if not handled:
+                self.history.append({"role": "user", "content": user_in})
+
+            # Refresh system prompt with updated states
+            system = self._build_system_prompt()
             reply = self._stream_response(self.history, system)
             if reply:
                 self.history.append({"role": "assistant", "content": reply})
 
-            # Trim history so we stay well under the context window
-            # Keep the first exchange (context) + last 30 turns
+            # Trim history: keep first exchange + last 30 turns
             if len(self.history) > 34:
                 self.history = self.history[:2] + self.history[-30:]
+
+    def _print_help(self):
+        print(f"""
+{C.BOLD}{C.BLUE}═══ PRÍKAZY ═══{C.END}
+  {C.CYAN}kvíz{C.END}      – 5-otázkový test (MCQ + voľné odpovede)
+  {C.CYAN}flash{C.END}     – 10 rýchlych kartičiek
+  {C.CYAN}feynman{C.END}   – vysvetlíš ty, ja opravím
+  {C.CYAN}recall{C.END}    – najprv ty odpovedáš, potom vysvetlenie
+  {C.CYAN}ďalej{C.END}     – nasledujúca téma
+  {C.CYAN}späť{C.END}      – predchádzajúca téma
+  {C.CYAN}zopakuj{C.END}   – chunked zhrnutie + ASCII schéma
+  {C.CYAN}príklad{C.END}   – príklad z praxe
+  {C.CYAN}zdroj{C.END}     – zdroje a linky
+  {C.CYAN}stav{C.END}      – pokrok (confidence bary)
+  {C.CYAN}slabé{C.END}     – najtažšie témy, začni s nimi
+  {C.CYAN}plán{C.END}      – 2-dňový plán štúdia (Pomodoro)
+  {C.CYAN}konf [1-5]{C.END} – zaznamenaj istotu pre aktuálnu tému
+  {C.CYAN}pomoc{C.END}     – tento zoznam
+  {C.CYAN}exit{C.END}      – ukonči (zobrazí výsledky)
+""")
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
@@ -328,8 +610,8 @@ PDF_URL = "https://drive.google.com/file/d/10D0KefogRHFsWPlm7AYSwlLKL8xC8B8a/vie
 
 
 def main():
-    header("StudyAI  –  Tvoj AI tutor pre skúšky")
-    print(f"{C.CYAN}  Skúška o 2 dni – začíname hneď!{C.END}\n")
+    header("StudyAI v2  –  Tvoj AI tutor s vedeckými technikami")
+    print(f"{C.CYAN}  Skúška o 2 dni – používame: Active Recall, SM-2, Feynman, Interleaving!{C.END}\n")
 
     ai = StudyAI()
 
@@ -350,6 +632,8 @@ def main():
         err("Žiadne témy. Ukončujem.")
         sys.exit(1)
 
+    ai.init_states()
+
     section("Načítané témy")
     for i, t in enumerate(ai.topics, 1):
         print(f"  {C.GREEN}{i:2}. {t}{C.END}")
@@ -364,14 +648,19 @@ def main():
         ok("Preskočené – výučba bude bez externých zdrojov.")
 
     # ── 3. Tutoring ───────────────────────────────────────────────────────────
-    section("Krok 3 – Interaktívna výučba")
-    print(f"""  {C.YEL}Príkazy:{C.END}
-    kvíz    – test z aktuálnej témy
-    ďalej   – nasledujúca téma
-    zopakuj – zhrnutie
-    zdroj   – zdroje a linky
-    stav    – pokrok
-    exit    – ukončiť
+    section("Krok 3 – Interaktívna výučba s vedeckými technikami")
+    print(f"""  {C.YEL}Techniky:{C.END}
+    Active Recall    – najprv TY odpovedáš, potom vysvetlenie
+    Spaced Repetition – slabšie témy sa opakujú častejšie
+    Feynman          – vysvetlíš ty, tutor opravuje
+    Interleaving     – mix tém pre lepšiu retenciu
+    Elaboratívny výsluch – "Prečo?", "Čo by sa stalo ak...?"
+    Dual Coding      – ASCII diagramy + text
+    Chunking         – max 5 kľúčových bodov naraz
+    Okamžitá spätná väzba – každá odpoveď hodnotená ihneď
+
+  {C.YEL}Kľúčové príkazy:{C.END}
+    kvíz, flash, feynman, recall, slabé, plán, konf [1-5], stav, exit
 """)
     input("  Stlač Enter a začíname …")
     ai.tutoring_session()
