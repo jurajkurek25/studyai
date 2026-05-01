@@ -6,7 +6,7 @@ APP_DIR="/home/webtova-studyai-research/htdocs/${DOMAIN}"
 REPO="https://github.com/jurajkurek25/studyai.git"
 BRANCH="claude/ai-tutoring-app-tq5zU"
 SERVICE="studyai"
-PORT=8000
+PORT=8091
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YEL='\033[1;33m'; NC='\033[0m'
 ok()  { echo -e "${GREEN}✓ $1${NC}"; }
