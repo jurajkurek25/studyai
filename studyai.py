@@ -159,6 +159,7 @@ class StudyAI:
 
         self.topics: list[str] = []
         self.resources: dict   = {}
+        self.pdf_resources: dict[str, str] = {}  # topic -> compact summary from uploaded PDFs
         self.states: dict[str, TopicState] = {}
         self.history: list     = []
         self.current_topic_idx: int = 0
@@ -204,6 +205,52 @@ Ak sa PDF nepodarí načítať, napíš práve: FAILED"""
                 return json.loads(m.group())
             except json.JSONDecodeError:
                 pass
+        return []
+
+    def extract_from_uploaded_pdf(self, filename: str, pdf_base64: str) -> list[str]:
+        """Read an uploaded PDF, extract topics and per-topic summaries."""
+        prompt = """Prečítaj tento PDF dokument a:
+1. Extrahuj VŠETKY témy/okruhy/kapitoly
+2. Pre každú tému napíš krátky súhrn (2-3 vety) z obsahu PDF
+
+Odpovedz IBA JSON-om (žiadny iný text):
+{
+  "topics": ["téma 1", "téma 2"],
+  "content": {
+    "téma 1": "kľúčové body z PDF...",
+    "téma 2": "kľúčové body z PDF..."
+  }
+}"""
+        try:
+            resp = self.client.messages.create(
+                model=self.model_fast,
+                max_tokens=4096,
+                messages=[{
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "application/pdf",
+                                "data": pdf_base64,
+                            },
+                            "title": filename,
+                        },
+                        {"type": "text", "text": prompt},
+                    ],
+                }],
+            )
+            text = "".join(b.text for b in resp.content if b.type == "text")
+            m = re.search(r"\{.*\}", text, re.DOTALL)
+            if m:
+                data = json.loads(m.group())
+                topics = data.get("topics", [])
+                for topic, summary in data.get("content", {}).items():
+                    self.pdf_resources[topic] = str(summary)[:400]
+                return topics
+        except Exception:
+            pass
         return []
 
     def ask_manual_topics(self) -> list[str]:
@@ -274,13 +321,23 @@ Odpovedz IBA JSON-om (žiadny iný text):
     def _build_system_prompt(self) -> str:
         topics_list = "\n".join(f"  {i+1}. {t}" for i, t in enumerate(self.topics))
 
-        # Compact resources: only quick_summary + up to 4 key_points per topic
+        # Compact resources: merge internet sources + uploaded PDF content
+        all_topics = list(dict.fromkeys(list(self.resources.keys()) + list(self.pdf_resources.keys())))
         res_lines = []
-        for t, r in self.resources.items():
-            summary = r.get("quick_summary", "")[:200]
-            kp = r.get("key_points", [])[:4]
-            kp_str = "; ".join(kp) if kp else ""
-            res_lines.append(f"• {t}: {summary}" + (f" | {kp_str}" if kp_str else ""))
+        for t in all_topics:
+            parts = []
+            r = self.resources.get(t)
+            if r:
+                summary = r.get("quick_summary", "")[:180]
+                kp = r.get("key_points", [])[:4]
+                if summary:
+                    parts.append(summary)
+                if kp:
+                    parts.append("| " + "; ".join(kp))
+            pdf_s = self.pdf_resources.get(t)
+            if pdf_s:
+                parts.append(f"[PDF] {pdf_s[:300]}")
+            res_lines.append(f"• {t}: " + " ".join(parts) if parts else f"• {t}")
         res_compact = "\n".join(res_lines) if res_lines else "(žiadne zdroje)"
 
         # Build topic states summary

@@ -9,7 +9,8 @@ import json
 import re
 import asyncio
 import uuid
-from fastapi import FastAPI, HTTPException
+import base64
+from fastapi import FastAPI, HTTPException, File, UploadFile, Form
 from fastapi.responses import StreamingResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -148,6 +149,36 @@ async def set_topics(req: TopicsRequest):
         return {"success": False, "error": "Žiadne témy"}
     ai.init_states()
     return {"success": True, "topics": ai.topics}
+
+
+@app.post("/api/upload_pdf")
+async def upload_pdf(session_id: str = Form(...), files: list[UploadFile] = File(...)):
+    ai = get_ai(session_id)
+    pdf_files = [f for f in files if f.filename.lower().endswith(".pdf")]
+
+    async def generate():
+        if not pdf_files:
+            yield f"data: {json.dumps({'type': 'error', 'msg': 'Žiadne PDF súbory'})}\n\n"
+            return
+
+        for i, f in enumerate(pdf_files):
+            yield f"data: {json.dumps({'type': 'progress', 'file': f.filename, 'i': i+1, 'total': len(pdf_files)})}\n\n"
+            content = await f.read()
+            pdf_b64 = base64.b64encode(content).decode()
+            topics = await asyncio.to_thread(ai.extract_from_uploaded_pdf, f.filename, pdf_b64)
+            for t in topics:
+                if t not in ai.topics:
+                    ai.topics.append(t)
+            yield f"data: {json.dumps({'type': 'done_file', 'file': f.filename, 'topics_found': len(topics)})}\n\n"
+
+        if not ai.topics:
+            yield f"data: {json.dumps({'type': 'error', 'msg': 'Nepodarilo sa extrahovať témy z PDF'})}\n\n"
+            return
+
+        ai.init_states()
+        yield f"data: {json.dumps({'type': 'complete', 'topics': ai.topics})}\n\n"
+
+    return StreamingResponse(generate(), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
 @app.post("/api/resources")

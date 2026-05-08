@@ -246,15 +246,73 @@ function showMain() {
   setCard(`
     <h2>📚 StudyAI v2</h2>
     <p class="sub">AI tutor s Active Recall, SM-2, Feynman technikou. Skúška za 2 dni!</p>
+    <button class="opt" onclick="goUpload()">
+      <div class="t">📎 Nahrať vlastné PDF(s)</div>
+      <div class="d">Nahráš prednášky/skriptá – AI extrahuje témy aj obsah</div>
+    </button>
     <button class="opt" onclick="goPdf()">
-      <div class="t">📄 Načítať okruhy z PDF</div>
-      <div class="d">Automaticky stiahne témy z Google Drive PDF</div>
+      <div class="t">📄 Načítať okruhy z PDF (Google Drive)</div>
+      <div class="d">Automaticky stiahne témy z nakonfigurovaného PDF</div>
     </button>
     <button class="opt" onclick="goManual()">
       <div class="t">✍️ Zadať témy manuálne</div>
       <div class="d">Napíš každú tému na nový riadok</div>
     </button>
+    <input type="file" id="pdfFileInput" accept=".pdf" multiple style="display:none" onchange="submitUpload(this)">
   `);
+}
+
+function goUpload() {
+  document.getElementById('pdfFileInput').click();
+}
+
+async function submitUpload(input) {
+  const files = input.files;
+  if (!files.length) return;
+
+  const names = Array.from(files).map(f => f.name).join(', ');
+  setCard(`
+    <h2>📎 Spracovávam PDF(s)</h2>
+    <p class="sub">${names}</p>
+    <div class="pbar-wrap"><div class="pbar" id="up" style="width:5%"></div></div>
+    <p class="status-text" id="us">Nahrávam...</p>
+    <div class="log" id="ul"></div>
+  `);
+
+  const fd = new FormData();
+  fd.append('session_id', sid);
+  for (const f of files) fd.append('files', f);
+
+  const resp = await fetch('/api/upload_pdf', { method: 'POST', body: fd });
+  const reader = resp.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  const total = files.length;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value);
+    const lines = buf.split('\n'); buf = lines.pop();
+    for (const line of lines) {
+      if (!line.startsWith('data: ')) continue;
+      const ev = JSON.parse(line.slice(6));
+      if (ev.type === 'progress') {
+        const pct = (ev.i / ev.total * 100).toFixed(0);
+        document.getElementById('up').style.width = pct + '%';
+        document.getElementById('us').textContent = `[${ev.i}/${ev.total}] ${ev.file}`;
+        appendLog(`📄 Čítam ${ev.file}...`);
+      } else if (ev.type === 'done_file') {
+        appendLog(`<span style="color:var(--green)">✓ ${ev.file} – ${ev.topics_found} tém</span>`);
+      } else if (ev.type === 'error') {
+        document.getElementById('us').textContent = '✗ ' + ev.msg;
+      } else if (ev.type === 'complete') {
+        document.getElementById('up').style.width = '100%';
+        document.getElementById('us').textContent = `✓ Extrahovaných ${ev.topics.length} tém`;
+        setTimeout(() => askResources(ev.topics.length), 700);
+      }
+    }
+  }
 }
 
 async function goPdf() {
