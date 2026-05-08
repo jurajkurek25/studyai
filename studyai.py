@@ -154,8 +154,8 @@ class StudyAI:
             sys.exit(1)
 
         self.client = anthropic.Anthropic(api_key=api_key)
-        self.model_fast  = "claude-sonnet-4-6"
-        self.model_tutor = "claude-opus-4-7"
+        self.model_fast  = "claude-haiku-4-5-20251001"
+        self.model_tutor = "claude-sonnet-4-6"
 
         self.topics: list[str] = []
         self.resources: dict   = {}
@@ -273,7 +273,15 @@ Odpovedz IBA JSON-om (žiadny iný text):
 
     def _build_system_prompt(self) -> str:
         topics_list = "\n".join(f"  {i+1}. {t}" for i, t in enumerate(self.topics))
-        res_json = json.dumps(self.resources, ensure_ascii=False, indent=2)
+
+        # Compact resources: only quick_summary + up to 4 key_points per topic
+        res_lines = []
+        for t, r in self.resources.items():
+            summary = r.get("quick_summary", "")[:200]
+            kp = r.get("key_points", [])[:4]
+            kp_str = "; ".join(kp) if kp else ""
+            res_lines.append(f"• {t}: {summary}" + (f" | {kp_str}" if kp_str else ""))
+        res_compact = "\n".join(res_lines) if res_lines else "(žiadne zdroje)"
 
         # Build topic states summary
         states_lines = []
@@ -292,7 +300,7 @@ Odpovedz IBA JSON-om (žiadny iný text):
 {states_summary}
 
 ═══ NÁJDENÉ ZDROJE & KĽÚČOVÉ BODY ═══
-{res_json}
+{res_compact}
 
 ═══ 8 TECHNÍK KTORÉ MUSÍŠ POUŽÍVAŤ ═══
 
@@ -371,9 +379,8 @@ exit      → ukonči reláciu
         try:
             with self.client.messages.stream(
                 model=self.model_tutor,
-                max_tokens=4096,
-                system=system,
-                thinking={"type": "adaptive"},
+                max_tokens=1500,
+                system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
                 messages=messages,
             ) as stream:
                 for event in stream:
@@ -385,8 +392,8 @@ exit      → ukonči reláciu
             err(f"Streaming error: {exc}")
             resp = self.client.messages.create(
                 model=self.model_tutor,
-                max_tokens=4096,
-                system=system,
+                max_tokens=1500,
+                system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
                 messages=messages,
             )
             for block in resp.content:
@@ -579,9 +586,9 @@ exit      → ukonči reláciu
             if reply:
                 self.history.append({"role": "assistant", "content": reply})
 
-            # Trim history: keep first exchange + last 30 turns
-            if len(self.history) > 34:
-                self.history = self.history[:2] + self.history[-30:]
+            # Trim history: keep first exchange + last 12 turns
+            if len(self.history) > 14:
+                self.history = self.history[:2] + self.history[-12:]
 
     def _print_help(self):
         print(f"""

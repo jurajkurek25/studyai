@@ -68,13 +68,14 @@ async def stream_ai_response(ai: StudyAI, system: str):
     queue: asyncio.Queue = asyncio.Queue()
     loop = asyncio.get_running_loop()
 
+    cached_system = [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
+
     def run_sync():
         try:
             with ai.client.messages.stream(
                 model=ai.model_tutor,
-                max_tokens=4096,
-                system=system,
-                thinking={"type": "adaptive"},
+                max_tokens=1500,
+                system=cached_system,
                 messages=ai.history,
             ) as stream:
                 for event in stream:
@@ -86,8 +87,8 @@ async def stream_ai_response(ai: StudyAI, system: str):
         except anthropic.BadRequestError:
             resp = ai.client.messages.create(
                 model=ai.model_tutor,
-                max_tokens=4096,
-                system=system,
+                max_tokens=1500,
+                system=cached_system,
                 messages=ai.history,
             )
             for block in resp.content:
@@ -110,8 +111,8 @@ async def stream_ai_response(ai: StudyAI, system: str):
 
     if full:
         ai.history.append({"role": "assistant", "content": full})
-    if len(ai.history) > 34:
-        ai.history = ai.history[:2] + ai.history[-30:]
+    if len(ai.history) > 14:
+        ai.history = ai.history[:2] + ai.history[-12:]
 
     yield f"data: {json.dumps({'type': 'done', 'states': states_list(ai)})}\n\n"
 
