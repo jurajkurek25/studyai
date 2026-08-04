@@ -22,6 +22,7 @@ app = FastAPI(title="StudyAI v2")
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 sessions: dict[str, StudyAI] = {}
+resource_jobs: dict[str, dict] = {}  # session_id → progress info
 
 
 def get_ai(session_id: str) -> StudyAI:
@@ -149,16 +150,17 @@ async def set_topics(req: TopicsRequest):
     return {"success": True, "topics": ai.topics}
 
 
-@app.post("/api/resources")
-async def find_resources(session_id: str):
-    ai = get_ai(session_id)
+async def _run_resource_job(session_id: str, ai: StudyAI):
+    """Background task – beží aj keď je prehliadač zatvorený."""
+    topics_to_search = ai.topics[:5]
+    job = resource_jobs[session_id]
+    job["total"] = len(topics_to_search)
 
-    async def generate():
-        topics_to_search = ai.topics[:5]  # max 5, inak trvá večnosť
-        for i, topic in enumerate(topics_to_search):
-            yield f"data: {json.dumps({'type': 'progress', 'topic': topic, 'i': i+1, 'total': len(topics_to_search)})}\n\n"
+    for i, topic in enumerate(topics_to_search):
+        job["current"] = i + 1
+        job["current_topic"] = topic
 
-            prompt = f"""Nájdi najlepšie vzdelávacie materiály pre tému: "{topic}"
+        prompt = f"""Nájdi najlepšie vzdelávacie materiály pre tému: "{topic}"
 Použi web_search a web_fetch. Hľadaj vysvetlenia, príklady, YouTube videá.
 Odpovedz IBA JSON-om:
 {{
@@ -167,6 +169,7 @@ Odpovedz IBA JSON-om:
   "quick_summary": "2-3 vety o téme"
 }}"""
 
+        try:
             raw = await asyncio.to_thread(
                 run_tool_loop,
                 ai.client, ai.model_fast,
@@ -174,7 +177,6 @@ Odpovedz IBA JSON-om:
                 StudyAI.TOOLS_SEARCH,
                 2048,
             )
-
             m = re.search(r"\{.*\}", raw, re.DOTALL)
             if m:
                 try:
@@ -183,12 +185,31 @@ Odpovedz IBA JSON-om:
                     ai.resources[topic] = {"quick_summary": raw[:600]}
             else:
                 ai.resources[topic] = {"quick_summary": raw[:600]}
+        except Exception as e:
+            ai.resources[topic] = {"quick_summary": f"Chyba: {e}"}
 
-            yield f"data: {json.dumps({'type': 'done_topic', 'topic': topic})}\n\n"
+        job["done"].append(topic)
 
-        yield f"data: {json.dumps({'type': 'complete'})}\n\n"
+    job["status"] = "done"
 
-    return StreamingResponse(generate(), media_type="text/event-stream", headers=SSE_HEADERS)
+
+@app.post("/api/resources")
+async def find_resources(session_id: str):
+    ai = get_ai(session_id)
+    resource_jobs[session_id] = {
+        "status": "running",
+        "current": 0,
+        "total": min(len(ai.topics), 5),
+        "current_topic": "",
+        "done": [],
+    }
+    asyncio.create_task(_run_resource_job(session_id, ai))
+    return {"started": True}
+
+
+@app.get("/api/resources/status/{session_id}")
+async def resource_status(session_id: str):
+    return resource_jobs.get(session_id, {"status": "not_started"})
 
 
 @app.get("/api/status/{session_id}")
